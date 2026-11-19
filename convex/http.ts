@@ -54,7 +54,12 @@ const handlePreflight = () => {
 //   - `x-real-ip` is stripped from client requests (always absent), so it is
 //     deliberately NOT trusted here — it would only add a spoofable surface if
 //     the upstream ever changed.
-function getClientIp(request: Request): string {
+//
+// NOTE: since the storefront proxies /api/* through its own domain (Vercel →
+// Convex, see vercel.json), this "peer" address is the real client only for
+// direct calls. For proxied calls it is a shared Vercel egress address — use
+// getClientIp() below to identify the actual visitor.
+function getPeerIp(request: Request): string {
   const cfIp = request.headers.get("cf-connecting-ip");
   if (cfIp) return cfIp.trim();
 
@@ -69,6 +74,25 @@ function getClientIp(request: Request): string {
   }
 
   return "unknown";
+}
+
+// The visitor's own address.
+//
+// Verified empirically: when a request comes through the Vercel proxy, Vercel
+// sets `x-vercel-proxied-for` to the true client IP and OVERWRITES any value
+// the browser supplied, so through the storefront it cannot be forged. On a
+// direct call to *.convex.site, however, the header is whatever the caller
+// sends. It is therefore treated as a *claim*: good enough to keep honest
+// visitors in separate buckets, but every limit keyed on it is additionally
+// capped per peer address (see rateLimitOk), so forging it buys an attacker at
+// most PROXY_PEER_MULTIPLIER times the normal allowance from their real IP.
+const IP_SHAPE = /^[0-9a-fA-F:.]{3,45}$/;
+const PROXY_PEER_MULTIPLIER = 5;
+
+function getClientIp(request: Request): string {
+  const claimed = (request.headers.get("x-vercel-proxied-for") || "").split(",")[0].trim();
+  if (claimed && IP_SHAPE.test(claimed)) return claimed;
+  return getPeerIp(request);
 }
 
 // The ntfy topic is effectively a secret: anyone who knows it can read every
@@ -133,12 +157,34 @@ async function rateLimitOk(
   windowMs: number
 ): Promise<boolean> {
   const ip = getClientIp(request);
+  const peer = getPeerIp(request);
   const res = await ctx.runMutation(internal.rateLimit.hit, {
     key: `${bucket}:${ip}`,
     max,
     windowMs,
   });
-  return res.allowed === true;
+  if (res.allowed !== true) return false;
+
+  // Proxied (or claimed-to-be-proxied) request: also cap the connecting peer,
+  // so a forged client address cannot be rotated to dodge the limit. Checked
+  // only after the per-client limit passed, so one noisy visitor cannot use up
+  // the allowance shared by everyone behind the same proxy address.
+  if (ip !== peer) {
+    try {
+      const peerRes = await ctx.runMutation(internal.rateLimit.hit, {
+        key: `${bucket}:edge:${peer}`,
+        max: max * PROXY_PEER_MULTIPLIER,
+        windowMs,
+      });
+      if (peerRes.allowed !== true) return false;
+    } catch (err) {
+      // This counter is shared by every visitor behind the same proxy address,
+      // so simultaneous requests can collide on the write. The visitor already
+      // passed their own limit above — never fail a real request over that.
+      console.warn("Peer rate-limit write conflict (allowed):", err);
+    }
+  }
+  return true;
 }
 
 const tooManyRequests = () =>
@@ -163,10 +209,29 @@ http.route({
     const body = await request.json();
     
     const ip = getClientIp(request);
-               
+    const peer = getPeerIp(request);
+    const clientId = String(body.clientId || "unknown");
+
+    // The 3-attempts lockout is keyed on the visitor's address. When that
+    // address is only a claim (request came via the proxy, or says it did),
+    // back it with a cap per connecting peer so rotating forged addresses
+    // cannot be used to guess passwords. Attempts from an already locked-out
+    // visitor are not counted, so they cannot exhaust the shared allowance.
+    if (ip !== peer) {
+      const lock = await ctx.runQuery(internal.adminAuth.lockStatus, { ip, clientId });
+      if (!lock.locked) {
+        const peerRes = await ctx.runMutation(internal.rateLimit.hit, {
+          key: `adminlogin:edge:${peer}`,
+          max: 30,
+          windowMs: 60 * 60 * 1000,
+        });
+        if (peerRes.allowed !== true) return tooManyRequests();
+      }
+    }
+
     const res = await ctx.runMutation(internal.adminAuth.adminLogin, {
       password: body.password || "",
-      clientId: body.clientId || "unknown",
+      clientId,
       ip: ip,
       rememberMe: body.rememberMe || false,
     });

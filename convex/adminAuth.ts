@@ -112,6 +112,16 @@ async function resetAttempts(ctx: any, ip: string, clientId: string) {
   }
 }
 
+// Read-only lockout check (used by the HTTP layer before counting an attempt
+// against the shared per-proxy allowance).
+export const lockStatus = internalQuery({
+  args: { ip: v.string(), clientId: v.string() },
+  handler: async (ctx, args) => {
+    const lockout = await getLockout(ctx, args.ip, args.clientId);
+    return { locked: lockout.locked };
+  },
+});
+
 // Mutation to perform admin login
 export const adminLogin = internalMutation({
   args: {
