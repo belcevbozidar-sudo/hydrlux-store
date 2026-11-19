@@ -29,6 +29,8 @@
       "headers": { "Cache-Control": "public, max-age=2592000, stale-while-revalidate=86400" },
       "continue": true
     },
+    { "src": "/api/storage/(.*)", "dest": "https://shiny-bass-730.eu-west-1.convex.cloud/api/storage/$1" },
+    { "src": "/api/(.*)", "dest": "https://shiny-bass-730.eu-west-1.convex.site/api/$1" },
     { "handle": "filesystem" },
     { "src": "/thank-you", "dest": "/thank-you.html" },
     { "src": "/product/(.*)", "dest": "/index.html" },

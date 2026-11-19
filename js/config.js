@@ -972,9 +972,21 @@ if (hasOldUnsplashOrPng || hasOldCategoryIds) {
   localStorage.removeItem("hydrolux_builder_options");
 }
 
+// Чете JSON от localStorage и обръща адресите на файлове към домейна на сайта
+// (стари кеширани данни сочат директно към convex.site — вж. js/backend.js).
+function readLocalJson(key, fallback) {
+  const raw = localStorage.getItem(key);
+  if (raw === null || raw === undefined) return fallback;
+  const text = (typeof HydroluxBackend !== "undefined" && HydroluxBackend.localizeJson)
+    ? HydroluxBackend.localizeJson(raw)
+    : raw;
+  return JSON.parse(text);
+}
+
 function normalizePaths(products, categories) {
-  const backendUrl = (typeof HydroluxBackend !== "undefined" && HydroluxBackend.httpUrl) 
-    ? HydroluxBackend.httpUrl 
+  // "" на публикувания сайт (същият домейн през проксито), директен адрес локално.
+  const backendUrl = (typeof HydroluxBackend !== "undefined")
+    ? HydroluxBackend.httpUrl
     : "https://shiny-bass-730.eu-west-1.convex.site";
 
   if (Array.isArray(products)) {
@@ -1007,7 +1019,7 @@ const staticCategories = [...CONFIG.categories];
 
 if (localStorage.getItem("hydrolux_products")) {
   try {
-    const local = filterOldItems(JSON.parse(localStorage.getItem("hydrolux_products")));
+    const local = filterOldItems(readLocalJson("hydrolux_products", []));
     reconcileTombstones(CONFIG.deletedProductIds, local);
     CONFIG.products = applyTombstones(local, CONFIG.deletedProductIds);
     normalizePaths(CONFIG.products, null);
@@ -1020,7 +1032,7 @@ if (localStorage.getItem("hydrolux_products")) {
 
 if (localStorage.getItem("hydrolux_categories")) {
   try {
-    const local = filterOldItems(JSON.parse(localStorage.getItem("hydrolux_categories")));
+    const local = filterOldItems(readLocalJson("hydrolux_categories", []));
     reconcileTombstones(CONFIG.deletedCategoryIds, local);
     CONFIG.categories = applyTombstones(mergeById(local, staticCategories), CONFIG.deletedCategoryIds);
     normalizePaths(null, CONFIG.categories);
@@ -1166,8 +1178,8 @@ CONFIG.ready = (async () => {
   });
 
   try {
-    const localProducts = JSON.parse(localStorage.getItem("hydrolux_products") || "[]");
-    const localCategories = JSON.parse(localStorage.getItem("hydrolux_categories") || "[]");
+    const localProducts = readLocalJson("hydrolux_products", []);
+    const localCategories = readLocalJson("hydrolux_categories", []);
     const localTemplates = JSON.parse(localStorage.getItem("hydrolux_table_templates") || "[]");
 
     let isLoaded = false;

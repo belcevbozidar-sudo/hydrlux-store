@@ -1,7 +1,62 @@
 // Convex-backed persistence for products, categories, table templates, carts and orders.
+//
+// ВАЖНО — защо заявките минават през домейна на сайта:
+// Антивирусни програми (Avast/AVG и др.) блокират директните връзки към
+// *.convex.site като „URL:Blacklist", при което каталогът, снимките и входът
+// в админа спират да работят за тези потребители. Затова на публикувания сайт
+// всичко върви през същия домейн (/api/...), а Vercel го препраща към Convex
+// (вж. "routes" във vercel.json). Браузърът никога не се свързва с convex.site.
+// Само при локална разработка (localhost) няма прокси и се ползва директният адрес.
+const HYDROLUX_DIRECT_API = "https://shiny-bass-730.eu-west-1.convex.site";
+const HYDROLUX_DIRECT_STORAGE = "https://shiny-bass-730.eu-west-1.convex.cloud";
+const HYDROLUX_IS_LOCAL_DEV = (() => {
+  try {
+    const h = window.location.hostname;
+    return window.location.protocol === "file:" || h === "localhost" || h === "127.0.0.1" || h === "[::1]";
+  } catch (e) {
+    return false;
+  }
+})();
+
 const HydroluxBackend = {
-  httpUrl: "https://shiny-bass-730.eu-west-1.convex.site",
+  directUrl: HYDROLUX_DIRECT_API,
+  storageDirectUrl: HYDROLUX_DIRECT_STORAGE,
+  // "" = същият домейн (през проксито на Vercel)
+  httpUrl: HYDROLUX_IS_LOCAL_DEV ? HYDROLUX_DIRECT_API : "",
   storagePrefix: "hydrolux_",
+
+  // ---- Адреси на файлове (снимки, PDF) ------------------------------------
+  // В базата адресите се пазят в „каноничен" вид (пълен адрес към Convex).
+  // При четене ги обръщаме към домейна на сайта, при запис — обратно, така че
+  // форматът в базата не се променя.
+  localizeJson(str) {
+    if (typeof str !== "string" || this.httpUrl !== "") return str;
+    return str
+      .split(`${this.directUrl}/api/`).join("/api/")
+      .split(`${this.storageDirectUrl}/api/storage/`).join("/api/storage/");
+  },
+
+  canonicalizeJson(str) {
+    if (typeof str !== "string") return str;
+    // Само относителни адреси: пред "/api/..." не трябва да има част от домейн.
+    return str
+      .replace(/(^|[^A-Za-z0-9.\-:\/])\/api\/storage\//g, `$1${this.storageDirectUrl}/api/storage/`)
+      .replace(/(^|[^A-Za-z0-9.\-:\/])\/api\/file\?/g, `$1${this.directUrl}/api/file?`);
+  },
+
+  localizeUrl(url) {
+    return this.localizeJson(url);
+  },
+
+  localize(value) {
+    if (value === null || value === undefined || this.httpUrl !== "") return value;
+    try { return JSON.parse(this.localizeJson(JSON.stringify(value))); } catch (e) { return value; }
+  },
+
+  canonicalize(value) {
+    if (value === null || value === undefined) return value;
+    try { return JSON.parse(this.canonicalizeJson(JSON.stringify(value))); } catch (e) { return value; }
+  },
 
   async request(path, options = {}) {
     const method = options.method || "GET";
@@ -79,11 +134,15 @@ const HydroluxBackend = {
     
     if (state.products && state.products.__compressed) {
       const decompressed = await this.decompressString(state.products.data);
-      state.products = JSON.parse(decompressed);
+      state.products = JSON.parse(this.localizeJson(decompressed));
+    } else if (state.products) {
+      state.products = this.localize(state.products);
     }
     if (state.categories && state.categories.__compressed) {
       const decompressed = await this.decompressString(state.categories.data);
-      state.categories = JSON.parse(decompressed);
+      state.categories = JSON.parse(this.localizeJson(decompressed));
+    } else if (state.categories) {
+      state.categories = this.localize(state.categories);
     }
     
     return state;
@@ -92,15 +151,16 @@ const HydroluxBackend = {
   async saveState(values) {
     const clonedValues = { ...values };
     
-    if (clonedValues.products && typeof CompressionStream !== "undefined") {
-      const jsonStr = JSON.stringify(clonedValues.products);
-      const compressed = await this.compressString(jsonStr);
-      clonedValues.products = { __compressed: true, data: compressed };
-    }
-    if (clonedValues.categories && typeof CompressionStream !== "undefined") {
-      const jsonStr = JSON.stringify(clonedValues.categories);
-      const compressed = await this.compressString(jsonStr);
-      clonedValues.categories = { __compressed: true, data: compressed };
+    for (const key of ["products", "categories"]) {
+      if (!clonedValues[key]) continue;
+      // Адресите на файловете се записват в каноничен вид (вж. canonicalizeJson).
+      const jsonStr = this.canonicalizeJson(JSON.stringify(clonedValues[key]));
+      if (typeof CompressionStream !== "undefined") {
+        const compressed = await this.compressString(jsonStr);
+        clonedValues[key] = { __compressed: true, data: compressed };
+      } else {
+        clonedValues[key] = JSON.parse(jsonStr);
+      }
     }
 
     return await this.request("/api/state", {
@@ -111,10 +171,14 @@ const HydroluxBackend = {
 
   async saveStateValue(key, value) {
     let finalValue = value;
-    if ((key === "products" || key === "categories") && value && typeof CompressionStream !== "undefined") {
-      const jsonStr = JSON.stringify(value);
-      const compressed = await this.compressString(jsonStr);
-      finalValue = { __compressed: true, data: compressed };
+    if ((key === "products" || key === "categories") && value) {
+      const jsonStr = this.canonicalizeJson(JSON.stringify(value));
+      if (typeof CompressionStream !== "undefined") {
+        const compressed = await this.compressString(jsonStr);
+        finalValue = { __compressed: true, data: compressed };
+      } else {
+        finalValue = JSON.parse(jsonStr);
+      }
     }
     return await this.request("/api/state-value", {
       method: "POST",
@@ -152,13 +216,13 @@ const HydroluxBackend = {
     if (!product || !product.id) return { ok: false, error: "no product" };
     return await this.request("/api/product-archive", {
       method: "POST",
-      body: { productId: String(product.id), data: product, reason },
+      body: { productId: String(product.id), data: this.canonicalize(product), reason },
     });
   },
 
   async getArchivedProducts() {
     const result = await this.request("/api/product-archive", { method: "GET" });
-    return (result && result.products) || [];
+    return this.localize((result && result.products) || []);
   },
 
   async markArchivedProductRestored(productId) {
@@ -223,7 +287,9 @@ const HydroluxBackend = {
       throw new Error(`PDF upload failed: ${response.status}`);
     }
 
-    return await response.json();
+    const result = await response.json();
+    if (result && result.url) result.url = this.localizeUrl(result.url);
+    return result;
   },
 
   async saveCart(items) {

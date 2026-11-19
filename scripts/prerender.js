@@ -58,10 +58,24 @@ function decompressField(field) {
   return field || [];
 }
 
+// Файловете (снимки, PDF) се сервират през домейна на сайта (/api/... е прокси
+// към Convex във vercel.json), защото антивирусни програми блокират директните
+// адреси към *.convex.site. Затова в готовия HTML не трябва да остава convex адрес.
+const CONVEX_CLOUD = CONVEX_SITE.replace('.convex.site', '.convex.cloud');
+function toSiteUrls(text) {
+  if (typeof text !== 'string') return text;
+  return text
+    .split(`${CONVEX_SITE}/api/`).join(`${SITE_ORIGIN}/api/`)
+    .split(`${CONVEX_CLOUD}/api/storage/`).join(`${SITE_ORIGIN}/api/storage/`);
+}
+function toSiteUrlsDeep(value) {
+  return JSON.parse(toSiteUrls(JSON.stringify(value)));
+}
+
 function resolveImageUrl(img) {
   if (!img) return '';
-  if (img.startsWith('http')) return img;
-  if (img.startsWith('/api/file')) return CONVEX_SITE + img;
+  if (img.startsWith('http')) return toSiteUrls(img);
+  if (img.startsWith('/api/')) return SITE_ORIGIN + img;
   return `${SITE_ORIGIN}/${img.replace(/^\//, '')}`;
 }
 
@@ -71,8 +85,8 @@ async function fetchCatalogState() {
     throw new Error(`Prerender aborted: GET /api/state returned ${res.status}`);
   }
   const { state } = await res.json();
-  const products = decompressField(state.products);
-  const categories = decompressField(state.categories);
+  const products = toSiteUrlsDeep(decompressField(state.products));
+  const categories = toSiteUrlsDeep(decompressField(state.categories));
   const deletedProductIds = Array.isArray(state.deletedProductIds) ? state.deletedProductIds : [];
   return { products, categories, deletedProductIds };
 }
