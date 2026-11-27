@@ -5987,49 +5987,32 @@ const Admin = {
       const adminActive = (typeof App !== "undefined" && App.currentView === "admin") || 
                           (document.getElementById("admin-view")?.classList.contains("active"));
       if (adminActive) {
-        this.checkForNewOrders();
+        this.checkForNewOrdersCheap();
       }
     }, 4000); // Check every 4 seconds for instant real-time notifications
   },
 
-  startLiveVisitorsTracker() {
-    if (this.visitorsInterval) {
-      clearInterval(this.visitorsInterval);
+  // Всеки 4 секунди питаме само за номера на най-новата поръчка (един ред),
+  // а целият списък се тегли само когато се появи нова. Иначе се четеше
+  // цялата таблица с поръчки ~900 пъти на час, докато админът е отворен.
+  lastSeenOrderStamp: undefined,
+  async checkForNewOrdersCheap() {
+    try {
+      const res = await HydroluxBackend.getLatestOrderStamp();
+      if (!res || !res.ok) return;
+      if (res.latestId === this.lastSeenOrderStamp) return;
+      this.lastSeenOrderStamp = res.latestId;
+      await this.checkForNewOrders();
+    } catch (err) {
+      // Старият бекенд (или временна грешка): пълна проверка като преди.
+      await this.checkForNewOrders();
     }
-
-    let sessionId = sessionStorage.getItem("hydrolux_session_id");
-    if (!sessionId) {
-      sessionId = "sess_" + Date.now() + "_" + Math.random().toString(36).substring(2);
-      sessionStorage.setItem("hydrolux_session_id", sessionId);
-    }
-
-    const updateCount = async () => {
-      try {
-        // Send heartbeat for admin session
-        await fetch(`${HydroluxBackend.httpUrl}/api/heartbeat`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ sessionId }),
-        }).catch(err => console.warn("Failed to send admin heartbeat:", err));
-
-        // Get active count
-        const res = await HydroluxBackend.request("/api/visitors/active");
-        if (res && res.ok) {
-          const badge = document.getElementById("live-visitors-badge");
-          const countSpan = document.getElementById("live-visitors-count");
-          if (badge && countSpan) {
-            countSpan.textContent = res.count || 0;
-            badge.style.display = "inline-flex";
-          }
-        }
-      } catch (err) {
-        console.warn("Failed to fetch active visitors:", err);
-      }
-    };
-
-    updateCount();
-    this.visitorsInterval = setInterval(updateCount, 15000);
   },
+
+  // Брояч „посетители на живо": адресът /api/visitors/active не съществува и
+  // значката не е в страницата, а на всеки 15 секунди се пращаха две
+  // таксувани заявки. Оставено празно, за да не се чупи извикването.
+  startLiveVisitorsTracker() {},
 
   async checkForNewOrders() {
     try {

@@ -280,11 +280,32 @@ http.route({
   method: "GET",
   handler: httpAction(async (ctx, request) => {
     // PUBLIC READ endpoint
-    const res = await ctx.runQuery(internal.state.getState, {});
+    //
+    // When the caller asks for a specific catalog version (?v=<version> from
+    // /api/state-version) and that IS the current version, the response is
+    // immutable for that URL: the browser and the CDN may keep it, so repeat
+    // visits no longer re-read the ~600 KB document from the database. Any
+    // save bumps the version, so visitors still always get the latest catalog.
+    const res: any = await ctx.runQuery(internal.state.getState, {});
+    const asked = new URL(request.url).searchParams.get("v");
+    const cacheable = asked !== null && res.version !== null && String(res.version) === asked;
     return new Response(JSON.stringify(res), {
       status: 200,
-      headers: noCacheHeaders,
+      headers: cacheable
+        ? { ...corsHeaders, "Cache-Control": "public, max-age=31536000, s-maxage=31536000, immutable" }
+        : noCacheHeaders,
     });
+  }),
+});
+
+// PUBLIC: the current catalog version only (a few bytes). Lets visitors
+// fetch the full catalog by version and reuse it from cache.
+http.route({
+  path: "/api/state-version",
+  method: "GET",
+  handler: httpAction(async (ctx) => {
+    const res = await ctx.runQuery(internal.state.getStateVersion, {});
+    return new Response(JSON.stringify(res), { status: 200, headers: noCacheHeaders });
   }),
 });
 
@@ -545,6 +566,20 @@ http.route({
       status: 200,
       headers: noCacheHeaders,
     });
+  }),
+});
+
+// SECURED: id of the newest order only — the admin panel polls this every few
+// seconds and downloads the full order list only when it changes.
+http.route({
+  path: "/api/admin/orders/latest",
+  method: "GET",
+  handler: httpAction(async (ctx, request) => {
+    if (!(await verifySessionToken(ctx, request))) {
+      return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401, headers: corsHeaders });
+    }
+    const res = await ctx.runQuery(internal.orders.latestOrderStamp, {});
+    return new Response(JSON.stringify(res), { status: 200, headers: noCacheHeaders });
   }),
 });
 

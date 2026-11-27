@@ -92,6 +92,22 @@ export default defineSchema({
     createdAt: v.number(),
   }).index("by_createdAt", ["createdAt"]),
 
+  // Малък индекс на резервните копия (без самия каталог). Подрязването и
+  // списъкът в админа четат само него, вместо да зареждат по 600 KB на копие.
+  stateBackupIndex: defineTable({
+    backupId: v.id("stateBackups"),
+    createdAt: v.number(),
+    productsUpdatedAt: v.optional(v.number()),
+    categoriesUpdatedAt: v.optional(v.number()),
+    productCount: v.union(v.number(), v.null()),
+  }).index("by_createdAt", ["createdAt"]).index("by_backupId", ["backupId"]),
+
+  // Един малък документ с версията на каталога. Посетителите питат първо за
+  // нея (няколко байта), а пълният каталог се кешира по версия.
+  stateMeta: defineTable({
+    version: v.number(),
+  }),
+
   // Archived products log
   productArchive: defineTable({
     productId: v.string(),

@@ -10,44 +10,109 @@ import { v } from "convex/values";
 // failure this comment replaces.
 const MAX_BACKUPS = 15;
 
+// Bumps the tiny catalog-version document. Called on every write to `state`,
+// so visitors can cache the full catalog per version and only re-download it
+// after an actual change.
+async function bumpStateVersion(ctx: any, version: number) {
+  const meta = await ctx.db.query("stateMeta").first();
+  if (meta) await ctx.db.patch(meta._id, { version });
+  else await ctx.db.insert("stateMeta", { version });
+}
+
 // Copies the CURRENT state document into stateBackups before it gets
-// overwritten, then trims at most one snapshot beyond MAX_BACKUPS. Called
-// right before every save and every restore, so there is always a snapshot
-// of "what it looked like a moment ago" — and a trail of when each change
-// happened.
+// overwritten, then trims snapshots beyond MAX_BACKUPS. Called right before
+// every save and every restore, so there is always a snapshot of "what it
+// looked like a moment ago" — and a trail of when each change happened.
+//
+// Cost note: each snapshot is ~600 KB. Trimming used to read the newest
+// MAX_BACKUPS+1 *whole* snapshots (~10 MB) on every single save, which was by
+// far the biggest line on the Convex bill. It now reads only the small
+// stateBackupIndex rows and fetches nothing heavier than what it deletes.
 async function backupCurrentState(ctx: any, existing: any) {
   if (!existing) return;
 
-  await ctx.db.insert("stateBackups", {
+  const createdAt = Date.now();
+  const backupId = await ctx.db.insert("stateBackups", {
     products: existing.products,
     categories: existing.categories,
     builderOptions: existing.builderOptions,
     tableTemplates: existing.tableTemplates,
     productsUpdatedAt: existing.productsUpdatedAt,
     categoriesUpdatedAt: existing.categoriesUpdatedAt,
-    createdAt: Date.now(),
+    createdAt,
+  });
+  await ctx.db.insert("stateBackupIndex", {
+    backupId,
+    createdAt,
+    productsUpdatedAt: existing.productsUpdatedAt,
+    categoriesUpdatedAt: existing.categoriesUpdatedAt,
+    productCount: Array.isArray(existing.products) ? existing.products.length : null,
   });
 
-  // Bounded to MAX_BACKUPS+1 whole documents -- reading everything via
-  // .collect() here is what previously blew the 16MB read cap once enough
-  // backups had piled up, failing every save with an opaque Convex error.
-  // Deleting only the single oldest one per save keeps each call's read
-  // small and self-corrects within a few saves if the count ever gets ahead.
-  const recent = await ctx.db.query("stateBackups").withIndex("by_createdAt").order("desc").take(MAX_BACKUPS + 1);
-  if (recent.length > MAX_BACKUPS) {
-    await ctx.db.delete(recent[recent.length - 1]._id);
+  const recent = await ctx.db
+    .query("stateBackupIndex")
+    .withIndex("by_createdAt")
+    .order("desc")
+    .take(MAX_BACKUPS + 5);
+  for (const row of recent.slice(MAX_BACKUPS)) {
+    await ctx.db.delete(row.backupId);
+    await ctx.db.delete(row._id);
   }
 }
+
+// One-off migration: index snapshots created before stateBackupIndex existed.
+// Idempotent; reads each old snapshot once.
+export const backfillBackupIndex = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    const backups = await ctx.db.query("stateBackups").withIndex("by_createdAt").order("desc").take(MAX_BACKUPS + 5);
+    let added = 0;
+    for (const b of backups) {
+      const has = await ctx.db
+        .query("stateBackupIndex")
+        .withIndex("by_backupId", (q: any) => q.eq("backupId", b._id))
+        .first();
+      if (has) continue;
+      await ctx.db.insert("stateBackupIndex", {
+        backupId: b._id,
+        createdAt: b.createdAt,
+        productsUpdatedAt: b.productsUpdatedAt,
+        categoriesUpdatedAt: b.categoriesUpdatedAt,
+        productCount: Array.isArray(b.products) ? b.products.length : null,
+      });
+      added++;
+    }
+    const state = await ctx.db.query("state").first();
+    const meta = await ctx.db.query("stateMeta").first();
+    if (state && !meta) {
+      await ctx.db.insert("stateMeta", {
+        version: Math.max(state.productsUpdatedAt || 0, state.categoriesUpdatedAt || 0) || Date.now(),
+      });
+    }
+    return { ok: true, scanned: backups.length, added };
+  },
+});
+
+// Tiny read: the current catalog version (no catalog payload).
+export const getStateVersion = internalQuery({
+  args: {},
+  handler: async (ctx) => {
+    const meta = await ctx.db.query("stateMeta").first();
+    return { version: meta ? meta.version : null };
+  },
+});
 
 // Get the single state document
 export const getState = internalQuery({
   args: {},
   handler: async (ctx) => {
     const stateDoc = await ctx.db.query("state").first();
+    const meta = await ctx.db.query("stateMeta").first();
+    const version = meta ? meta.version : null;
     if (!stateDoc) {
-      return { state: {} };
+      return { state: {}, version };
     }
-    return { state: stateDoc };
+    return { state: stateDoc, version };
   },
 });
 
@@ -111,6 +176,7 @@ export const saveState = internalMutation({
     } else {
       await ctx.db.insert("state", stateObj);
     }
+    await bumpStateVersion(ctx, now);
 
     return { ok: true, updatedAt: now };
   },
@@ -140,6 +206,7 @@ export const saveStateValue = internalMutation({
       };
       stateObj[args.key] = args.value;
       await ctx.db.insert("state", stateObj);
+      await bumpStateVersion(ctx, now);
       return { ok: true, updatedAt: now };
     }
 
@@ -156,6 +223,7 @@ export const saveStateValue = internalMutation({
     }
 
     await ctx.db.patch(existing._id, patchObj);
+    await bumpStateVersion(ctx, now);
     return { ok: true, updatedAt: now };
   },
 });
@@ -165,14 +233,14 @@ export const saveStateValue = internalMutation({
 export const listBackups = internalQuery({
   args: {},
   handler: async (ctx) => {
-    const backups = await ctx.db.query("stateBackups").withIndex("by_createdAt").order("desc").take(MAX_BACKUPS);
+    const rows = await ctx.db.query("stateBackupIndex").withIndex("by_createdAt").order("desc").take(MAX_BACKUPS);
     return {
-      backups: backups.map((b) => ({
-        id: b._id,
-        createdAt: b.createdAt,
-        productsUpdatedAt: b.productsUpdatedAt,
-        categoriesUpdatedAt: b.categoriesUpdatedAt,
-        productCount: Array.isArray(b.products) ? b.products.length : null,
+      backups: rows.map((r) => ({
+        id: r.backupId,
+        createdAt: r.createdAt,
+        productsUpdatedAt: r.productsUpdatedAt,
+        categoriesUpdatedAt: r.categoriesUpdatedAt,
+        productCount: r.productCount,
       })),
     };
   },
@@ -212,6 +280,7 @@ export const restoreBackup = internalMutation({
     } else {
       await ctx.db.insert("state", stateObj);
     }
+    await bumpStateVersion(ctx, now);
 
     return { ok: true, updatedAt: now };
   },

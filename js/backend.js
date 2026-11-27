@@ -128,8 +128,26 @@ const HydroluxBackend = {
     return await responseText.text();
   },
 
+  // Каталогът се тегли по версия: първо малка заявка за номера на версията,
+  // после самият каталог на адрес с този номер. Този адрес не се променя,
+  // докато админът не запише нещо, така че браузърът и CDN-ът го пазят и
+  // повторните посещения не четат отново ~600 KB от базата. При всяка
+  // промяна версията се сменя и посетителят веднага получава новия каталог.
+  async fetchStateResult() {
+    try {
+      const meta = await this.request("/api/state-version", { authToken: "" });
+      if (meta && meta.version !== null && meta.version !== undefined) {
+        const response = await fetch(`${this.httpUrl}/api/state?v=${encodeURIComponent(meta.version)}`);
+        if (response.ok) return await response.json();
+      }
+    } catch (e) {
+      console.warn("Versioned catalog fetch failed, falling back", e);
+    }
+    return await this.request("/api/state", { authToken: "" });
+  },
+
   async getState() {
-    const result = await this.request("/api/state");
+    const result = await this.fetchStateResult();
     const state = result.state || {};
     
     if (state.products && state.products.__compressed) {
@@ -374,6 +392,10 @@ const HydroluxBackend = {
       method: "GET",
       authToken: this.getUserToken(),
     });
+  },
+
+  async getLatestOrderStamp() {
+    return await this.request("/api/admin/orders/latest", { method: "GET" });
   },
 
   async getAllOrders() {

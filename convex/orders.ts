@@ -162,6 +162,16 @@ export const getAllOrders = internalQuery({
   },
 });
 
+// Cheap "has anything new arrived?" check for the admin panel's 4-second poll:
+// reads ONE order instead of the whole table on every tick.
+export const latestOrderStamp = internalQuery({
+  args: {},
+  handler: async (ctx) => {
+    const last = await ctx.db.query("orders").order("desc").first();
+    return { ok: true, latestId: last ? last._id : null };
+  },
+});
+
 // Get the logged-in customer's own orders (User Profile).
 //
 // Queried strictly by the account id resolved from the session token. Email is

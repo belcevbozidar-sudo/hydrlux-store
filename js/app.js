@@ -68,41 +68,10 @@ const App = {
     }
   },
 
-  startHeartbeat() {
-    if (typeof HydroluxBackend === "undefined") return;
-
-    let sessionId = sessionStorage.getItem("hydrolux_session_id");
-    if (!sessionId) {
-      sessionId = "sess_" + Date.now() + "_" + Math.random().toString(36).substring(2);
-      sessionStorage.setItem("hydrolux_session_id", sessionId);
-    }
-
-    const sendHeartbeat = () => {
-      fetch(`${HydroluxBackend.httpUrl}/api/heartbeat`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionId }),
-      }).catch(err => console.warn("Failed to send heartbeat:", err));
-    };
-
-    // Defer the first heartbeat until the page is idle so this analytics call
-    // doesn't compete with rendering / the LCP image during initial load.
-    const startBeating = () => {
-      sendHeartbeat();
-      setInterval(sendHeartbeat, 20000);
-    };
-    if (document.readyState === "complete") {
-      startBeating();
-    } else {
-      window.addEventListener("load", () => {
-        if ("requestIdleCallback" in window) {
-          requestIdleCallback(startBeating, { timeout: 3000 });
-        } else {
-          setTimeout(startBeating, 1500);
-        }
-      }, { once: true });
-    }
-  },
+  // Сървърът никога не е правил нищо с тези сигнали (отговаря само "ok"), а
+  // всеки отворен раздел пращаше по един на 20 секунди — хиляди излишни
+  // таксувани извиквания на ден. Оставено празно, за да не се чупят извикванията.
+  startHeartbeat() {},
 
   renderAllUI() {
     this.renderQuickCategories();
